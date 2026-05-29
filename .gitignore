@@ -1,0 +1,14 @@
+node_modules/
+dist/
+.env
+.codex/
+.claude/
+output/
+*.jpeg
+*.DS_Store
+*.jpg
+*.txt
+*.png
+*.webp
+*.mp3
+*.mp4

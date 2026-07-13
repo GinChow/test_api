@@ -1,7 +1,11 @@
-import { existsSync, readFileSync, statSync } from "node:fs";
-import { extname, resolve } from "node:path";
+import { existsSync, readFileSync, statSync, unlinkSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { basename, extname, join, resolve } from "node:path";
 import { postApi, getApi, downloadVideos } from "./common.ts";
 import type { MultiPromptItem } from "./common.ts";
+
+const MAX_INLINE_BYTES = 10 * 1024 * 1024;
 
 interface OmniImageItem {
   image_url: string;
@@ -46,16 +50,62 @@ function getImageMimeByExt(filePath: string): string {
   throw new Error(`不支持的图片格式: ${ext}，仅支持 .jpg/.jpeg/.png`);
 }
 
-function localImageToDataUrl(input: string): string {
+// 用 sips（macOS 自带）将超大图压缩到目标体积以内，输出临时 jpg 文件
+function compressForUpload(absPath: string): { path: string; cleanup: () => void } {
+  const target = 5 * 1024 * 1024;
+  // 逐级降低最长边与 JPEG 质量，命中目标（≤5MB）即停，尽量保留画质
+  const attempts = [
+    { dim: 6000, q: 95 },
+    { dim: 4096, q: 90 },
+    { dim: 3200, q: 85 },
+    { dim: 2560, q: 80 },
+    { dim: 2048, q: 75 },
+  ];
+  const outPath = join(tmpdir(), `omni_${Date.now()}_${basename(absPath, extname(absPath))}.jpg`);
+  for (const a of attempts) {
+    execFileSync(
+      "sips",
+      ["-Z", String(a.dim), "-s", "format", "jpeg", "-s", "formatOptions", String(a.q), absPath, "--out", outPath],
+      { stdio: "ignore" },
+    );
+    const size = statSync(outPath).size;
+    console.log(`  压缩尝试 maxDim=${a.dim} q=${a.q} -> ${(size / 1024 / 1024).toFixed(2)}MB`);
+    if (size <= target) break;
+  }
+  return {
+    path: outPath,
+    cleanup: () => {
+      try {
+        unlinkSync(outPath);
+      } catch {
+        // 临时文件清理失败不影响主流程
+      }
+    },
+  };
+}
+
+// 本地图统一上传 COS 并返回可访问 URL：≤10MB 直接传原图（保真），>10MB 先压缩再传
+async function localImageToImageUrl(input: string): Promise<string> {
   const absPath = resolve(input);
   const stat = statSync(absPath);
-  if (stat.size > 10 * 1024 * 1024) {
-    throw new Error(`图片文件超过 10MB: ${absPath}`);
-  }
   getImageMimeByExt(absPath);
-  const buffer = readFileSync(absPath);
-  // Omni 接口此处更稳妥的是传“纯 base64”，不带 data URL 前缀
-  return buffer.toString("base64");
+
+  // 动态 import：仅在确实需要上传时才加载 COS（避免无需上传的场景被 COS 配置校验阻断）
+  const { uploadFile } = await import("./cos-upload.ts");
+
+  if (stat.size <= MAX_INLINE_BYTES) {
+    const key = `upload/omni_${Date.now()}_${basename(absPath)}`;
+    return await uploadFile(absPath, key);
+  }
+
+  console.log(`[压缩] ${absPath} (${(stat.size / 1024 / 1024).toFixed(2)}MB) 超过 10MB，压缩后上传 COS`);
+  const { path: compressed, cleanup } = compressForUpload(absPath);
+  try {
+    const key = `upload/omni_${Date.now()}_${basename(compressed)}`;
+    return await uploadFile(compressed, key);
+  } finally {
+    cleanup();
+  }
 }
 
 function readPromptFile(input: string): string {
@@ -383,18 +433,20 @@ async function testCustom(): Promise<void> {
       case "--image_local":
         {
           const localPaths = value.split(",").map((x) => x.trim()).filter(Boolean);
-          imageList = imageList.concat(localPaths.map((p) => ({ image_url: localImageToDataUrl(p) })));
+          for (const p of localPaths) {
+            imageList.push({ image_url: await localImageToImageUrl(p) });
+          }
           i++;
         }
         break;
       case "--first-frame-local":
       case "--first_frame_local":
-        imageList.push({ image_url: localImageToDataUrl(value), type: "first_frame" });
+        imageList.push({ image_url: await localImageToImageUrl(value), type: "first_frame" });
         i++;
         break;
       case "--end-frame-local":
       case "--end_frame_local":
-        imageList.push({ image_url: localImageToDataUrl(value), type: "end_frame" });
+        imageList.push({ image_url: await localImageToImageUrl(value), type: "end_frame" });
         i++;
         break;
       case "--image-list":

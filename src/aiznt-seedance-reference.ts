@@ -1,5 +1,5 @@
-import { existsSync, readFileSync, statSync } from "node:fs";
-import { extname, resolve } from "node:path";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { extname, join, resolve } from "node:path";
 import { uploadFile } from "./cos-upload.ts";
 
 function loadEnv() {
@@ -36,6 +36,9 @@ const MODEL_SEEDANCE_2_FAST = "doubao-seedance-2-0-fast-260128";
 
 // V2.6：同一任务查询间隔需 ≥ 3 秒
 const MIN_QUERY_INTERVAL_MS = 3000;
+
+// 任务终态（对齐 aiznt-seedance-query.ts）
+const TERMINAL_STATUS = ["succeeded", "success", "failed", "expired", "cancelled"];
 
 type ImageRole = "first_frame" | "last_frame" | "reference_image";
 
@@ -75,6 +78,7 @@ function usage() {
   console.log("custom 通用参数:");
   console.log(`  --model <id>           默认 ${MODEL_SEEDANCE_2}；fast 用 ${MODEL_SEEDANCE_2_FAST}`);
   console.log("  --prompt <text>        文本提示词（也可作为第一个位置参数传入）");
+  console.log("  --prompt-file <path>   从文本文件读取提示词（与 --prompt 互斥，后者优先级更高）");
   console.log("  --ratio <r>            16:9|4:3|1:1|3:4|9:16|21:9|adaptive，默认 16:9");
   console.log("  --resolution <r>       480p|720p|1080p，默认 1080p（别名 --rs）");
   console.log("  --duration <int>       时长(秒) [4,15] 或 -1(模型自选)，默认 5（别名 --dur）");
@@ -106,6 +110,8 @@ function usage() {
   console.log("  --poll                 创建后自动轮询任务状态");
   console.log(`  --interval <ms>        轮询间隔，默认 10000（下限 ${MIN_QUERY_INTERVAL_MS}）`);
   console.log("  --max-retries <n>      最大轮询次数，默认 90");
+  console.log("  --raw                  终态仅返回原始响应，不打印字段摘要");
+  console.log("  （任务成功后 video_url 自动下载到 output/aiznt_seedance_<task_id>.mp4）");
 }
 
 function getApiKey(): string {
@@ -169,22 +175,74 @@ function extractTaskId(payload: unknown): string | undefined {
   return undefined;
 }
 
-function extractStatus(payload: unknown): string | undefined {
+// 兼容直接返回与 data 包裹两种结构，取业务主体（对齐 aiznt-seedance-query.ts）
+function taskBody(payload: unknown): Record<string, unknown> {
   const obj = asRecord(payload);
   const data = asRecord(obj.data);
-  const candidates = [obj.status, obj.task_status, data.status];
+  // 若 data 里带 status/id/content 等任意业务字段，则以 data 为主体
+  if (data.status !== undefined || data.content !== undefined || data.id !== undefined) {
+    return data;
+  }
+  return obj;
+}
+
+function extractStatus(payload: unknown): string | undefined {
+  const body = taskBody(payload);
+  const candidates = [body.status, body.task_status];
   for (const v of candidates) {
     if (typeof v === "string" && v.length > 0) return v;
   }
   return undefined;
 }
 
-function extractVideoUrl(payload: unknown): string | undefined {
-  const obj = asRecord(payload);
-  // 兼容直接返回与 data 包裹两种结构
-  const content = asRecord(obj.content ?? asRecord(obj.data).content);
-  const url = content.video_url;
-  return typeof url === "string" && url.length > 0 ? url : undefined;
+// 文档查询返回的关键字段摘要（对齐 aiznt-seedance-query.ts）
+function printSummary(payload: unknown) {
+  const body = taskBody(payload);
+  const content = asRecord(body.content);
+  const error = body.error;
+  const usageInfo = asRecord(body.usage);
+
+  const line = (label: string, value: unknown) => {
+    if (value === undefined || value === null || value === "") return;
+    console.log(`  ${label}: ${typeof value === "object" ? JSON.stringify(value) : value}`);
+  };
+
+  console.log("\n[任务摘要]");
+  line("id", body.id);
+  line("model", body.model);
+  line("status", body.status);
+  line("created_at", body.created_at);
+  line("updated_at", body.updated_at);
+  line("resolution", body.resolution);
+  line("ratio", body.ratio);
+  line("duration", body.duration);
+  line("frames", body.frames);
+  line("framespersecond", body.framespersecond);
+  line("generate_audio", body.generate_audio);
+  line("seed", body.seed);
+  line("revised_prompt", body.revised_prompt);
+  line("_request_id", body._request_id);
+
+  if (Object.keys(content).length > 0) {
+    console.log("[输出内容]");
+    line("video_url", content.video_url);
+    line("file_url", content.file_url);
+    line("last_frame_url", content.last_frame_url);
+  }
+
+  if (Object.keys(usageInfo).length > 0) {
+    console.log("[用量]");
+    line("completion_tokens", usageInfo.completion_tokens);
+    const toolUsage = asRecord(usageInfo.tool_usage);
+    if (Object.keys(toolUsage).length > 0) line("tool_usage", toolUsage);
+  }
+
+  if (error) {
+    const e = asRecord(error);
+    console.log("[错误]");
+    line("code", e.code);
+    line("message", e.message);
+  }
 }
 
 async function createTask(params: SeedanceRequest): Promise<{ taskId?: string; raw: unknown }> {
@@ -202,7 +260,37 @@ async function queryTask(taskId: string): Promise<unknown> {
   return await requestJson("GET", `${TASKS_PATH}/${taskId}`);
 }
 
-async function pollTask(taskId: string, intervalMs = 10000, maxRetries = 90): Promise<unknown> {
+// 下载产物到 output/（对齐项目其它脚本的下载惯例）
+const OUTPUT_DIR = resolve(import.meta.dirname ?? ".", "../output");
+
+async function downloadFile(url: string, filePath: string): Promise<void> {
+  console.log(`[下载] ${url}`);
+  console.log(`  -> ${filePath}`);
+  const res = await fetch(url);
+  if (!res.ok) {
+    throw new Error(`下载失败: HTTP ${res.status}`);
+  }
+  const buffer = Buffer.from(await res.arrayBuffer());
+  writeFileSync(filePath, buffer);
+  console.log(`  完成，文件大小: ${(buffer.length / 1024 / 1024).toFixed(2)} MB`);
+}
+
+// 从终态响应里取 video_url 保存到 output/；无 url 则跳过
+async function saveVideo(payload: unknown, taskId: string): Promise<void> {
+  const content = asRecord(taskBody(payload).content);
+  const url = content.video_url;
+  if (typeof url !== "string" || url.length === 0) {
+    console.log("[保存] 响应中没有 video_url，跳过下载");
+    return;
+  }
+  if (!existsSync(OUTPUT_DIR)) {
+    mkdirSync(OUTPUT_DIR, { recursive: true });
+  }
+  const fileName = `aiznt_seedance_${taskId}.mp4`;
+  await downloadFile(url, join(OUTPUT_DIR, fileName));
+}
+
+async function pollTask(taskId: string, intervalMs = 10000, maxRetries = 90, raw = false): Promise<unknown> {
   // V2.6：同一任务查询间隔需 ≥ 3 秒
   const interval = Math.max(intervalMs, MIN_QUERY_INTERVAL_MS);
   if (interval !== intervalMs) {
@@ -218,11 +306,9 @@ async function pollTask(taskId: string, intervalMs = 10000, maxRetries = 90): Pr
     const status = extractStatus(result)?.toLowerCase();
     console.log(`[轮询] 第 ${i}/${maxRetries} 次，状态: ${status ?? "unknown"}`);
 
-    if (["succeeded", "success", "failed", "expired", "cancelled"].includes(status ?? "")) {
-      const videoUrl = extractVideoUrl(result);
-      if (videoUrl) {
-        console.log(`\n[视频地址] ${videoUrl}`);
-      }
+    if (TERMINAL_STATUS.includes(status ?? "")) {
+      if (!raw) printSummary(result);
+      await saveVideo(result, taskId);
       return result;
     }
   }
@@ -376,6 +462,7 @@ async function runCustom() {
 
   let model = MODEL_SEEDANCE_2;
   let prompt = "[图1]的角色在[图2]的场景中自然走动，电影感镜头。";
+  let promptFile: string | undefined;
   let ratio = "16:9";
   let resolution = "1080p";
   let duration = 5;
@@ -383,6 +470,7 @@ async function runCustom() {
   let watermark: boolean | undefined;
   let webSearch = false;
   let shouldPoll = false;
+  let raw = false;
   let intervalMs = 10000;
   let maxRetries = 90;
   const mediaSpecs: MediaSpec[] = [];
@@ -397,6 +485,10 @@ async function runCustom() {
     }
     if (arg === "--web-search") {
       webSearch = true;
+      continue;
+    }
+    if (arg === "--raw") {
+      raw = true;
       continue;
     }
     if (arg === "--no-audio") {
@@ -424,6 +516,9 @@ async function runCustom() {
       case "--prompt":
         prompt = value;
         promptSet = true;
+        break;
+      case "--prompt-file":
+        promptFile = value;
         break;
       case "--ratio":
         ratio = value;
@@ -486,6 +581,20 @@ async function runCustom() {
     }
   }
 
+  // --prompt-file：从文本文件读取提示词；显式 --prompt / 位置参数优先级更高
+  if (promptFile !== undefined) {
+    if (promptSet) {
+      console.log("[提示] 同时指定了 --prompt 与 --prompt-file，已采用 --prompt 文本，忽略文件");
+    } else {
+      const absPath = resolve(promptFile);
+      if (!existsSync(absPath)) throw new Error(`提示词文件不存在: ${absPath}`);
+      const text = readFileSync(absPath, "utf-8").trim();
+      if (!text) throw new Error(`提示词文件内容为空: ${absPath}`);
+      prompt = text;
+      console.log(`[提示词] 已从文件读取: ${absPath} (${text.length} 字)`);
+    }
+  }
+
   if (!(duration === -1 || (Number.isInteger(duration) && duration >= 4 && duration <= 15))) {
     throw new Error("--duration 必须是 [4,15] 的整数或 -1");
   }
@@ -528,7 +637,7 @@ async function runCustom() {
   const { taskId } = await createTask(params);
 
   if (shouldPoll && taskId) {
-    await pollTask(taskId, intervalMs, maxRetries);
+    await pollTask(taskId, intervalMs, maxRetries, raw);
   } else if (shouldPoll) {
     console.log("[轮询] 未获取到 task_id，跳过轮询");
   }
@@ -540,10 +649,8 @@ async function runQuery() {
     throw new Error("query 需要 task_id，例如: ... query <task_id>");
   }
   const result = await queryTask(taskId);
-  const videoUrl = extractVideoUrl(result);
-  if (videoUrl) {
-    console.log(`\n[视频地址] ${videoUrl}`);
-  }
+  printSummary(result);
+  await saveVideo(result, taskId);
 }
 
 async function main() {

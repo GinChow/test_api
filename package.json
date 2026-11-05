@@ -4,6 +4,11 @@
   "description": "",
   "main": "index.js",
   "scripts": {
+    "xfyun:suntone": "node --experimental-strip-types src/xfyun-suntone.ts",
+    "huoshan:asr:basic": "node --experimental-strip-types src/huoshan-asr.ts basic",
+    "huoshan:asr:file": "node --experimental-strip-types src/huoshan-asr.ts file",
+    "huoshan:asr:submit": "node --experimental-strip-types src/huoshan-asr.ts submit",
+    "huoshan:asr:query": "node --experimental-strip-types src/huoshan-asr.ts query",
     "t2v:basic": "node --experimental-strip-types src/text2video.ts basic",
     "t2v:camera": "node --experimental-strip-types src/text2video.ts camera",
     "t2v:multishot": "node --experimental-strip-types src/text2video.ts multishot",

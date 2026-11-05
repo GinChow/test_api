@@ -1,40 +1,35 @@
-import { readFileSync } from "node:fs";
-import { resolve, basename, extname } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { resolve, basename } from "node:path";
+import { loadEnvFile } from "node:process";
+import { pathToFileURL } from "node:url";
 import COS from "cos-nodejs-sdk-v5";
-import { loadEnv } from "./common.ts";
 
-loadEnv();
-
-// ---------- 配置 ----------
-const SECRET_ID = process.env.COS_SECRET_ID;
-const SECRET_KEY = process.env.COS_SECRET_KEY;
-const BUCKET = process.env.COS_BUCKET || "tmp-media-1256938913";
-const REGION = process.env.COS_REGION || "ap-shanghai";
-
-if (!SECRET_ID || !SECRET_KEY) {
-  console.error("请在 .env 文件中设置 COS_SECRET_ID 和 COS_SECRET_KEY");
-  process.exit(1);
-}
-
-const cos = new COS({
-  SecretId: SECRET_ID,
-  SecretKey: SECRET_KEY,
-});
+// 独立加载 COS 配置，避免公共 Kling 模块的凭证校验副作用。
+const envPath = resolve(import.meta.dirname, "../.env");
+if (existsSync(envPath)) loadEnvFile(envPath);
 
 // ---------- 上传文件 ----------
-export async function uploadFile(localPath: string, cosKey?: string): Promise<string> {
+export async function uploadFile(localPath: string, cosKey?: string, signedUrlExpires?: number): Promise<string> {
+  const secretId = process.env.COS_SECRET_ID;
+  const secretKey = process.env.COS_SECRET_KEY;
+  const bucket = process.env.COS_BUCKET || "tmp-media-1256938913";
+  const region = process.env.COS_REGION || "ap-shanghai";
+  if (!secretId || !secretKey) {
+    throw new Error("请在 .env 文件中设置 COS_SECRET_ID 和 COS_SECRET_KEY");
+  }
+  const cos = new COS({ SecretId: secretId, SecretKey: secretKey });
   const absPath = resolve(localPath);
   const buffer = readFileSync(absPath);
   const key = cosKey || `upload/${Date.now()}_${basename(absPath)}`;
 
   console.log(`[上传] ${absPath} (${(buffer.length / 1024 / 1024).toFixed(2)} MB)`);
-  console.log(`  -> cos://${BUCKET}/${key}`);
+  console.log(`  -> cos://${bucket}/${key}`);
 
   return new Promise((ok, fail) => {
     cos.putObject(
       {
-        Bucket: BUCKET,
-        Region: REGION,
+        Bucket: bucket,
+        Region: region,
         Key: key,
         Body: buffer,
         onProgress(progressData: { percent: number }) {
@@ -48,7 +43,21 @@ export async function uploadFile(localPath: string, cosKey?: string): Promise<st
           fail(err);
         } else {
           console.log(`\n  上传完成, HTTP ${data.statusCode}`);
-          const url = `https://${data.Location}`;
+          if (signedUrlExpires !== undefined) {
+            // 供异步服务读取私有对象，签名有效期由调用方根据等待时间设置。
+            cos.getObjectUrl({
+              Bucket: bucket, Region: region, Key: key,
+              Sign: true, Method: "GET", Protocol: "https:", Expires: signedUrlExpires,
+            }, (signError, signed) => {
+              if (signError) fail(signError);
+              else {
+                console.log(`  已生成下载链接，有效期 ${signedUrlExpires} 秒`);
+                ok(signed.Url);
+              }
+            });
+            return;
+          }
+          const url = /^https?:\/\//.test(data.Location) ? data.Location : `https://${data.Location}`;
           console.log(`  URL: ${url}`);
           ok(url);
         }
@@ -75,7 +84,7 @@ async function main() {
 }
 
 // 仅直接运行时执行，被 import 时不执行
-const isMain = process.argv[1]?.includes("cos-upload");
+const isMain = process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
 if (isMain) {
   main().catch((err) => {
     console.error("执行出错:", err);

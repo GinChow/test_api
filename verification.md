@@ -79,3 +79,46 @@
 ## 2026-10-28 Codex：补全段落词级评分
 
 读取历史结果确认仅 sentences 无 details；web 复核官方 paragraph_need_word_score 默认 0。apply_patch 对 para 自动发送 1，其他模式不传；补充回归测试和说明。8/8 本地测试、tsc、git diff --check 通过。使用相同音频与历史 refText 真实重跑成功，新结果 output/xfyun_suntone_1793178891699_cf82e9b4-475d-4e7a-8e14-a808019a23ff.json；确认 result.result.sentences[].details[] 共 93 项（16 句），含 word、overall、overall_pron、tone 等。保留原结果。审查通过。
+
+## 2026-11-06 Codex：OpenLux Grok Imagine
+
+- 已完成：`src/openlux-grok-video.ts`、15 项 `node:test` 测试、5 个 npm 命令与 `docs/openlux-grok-video.md`。
+- 功能测试：`node --experimental-strip-types --test src/openlux-grok-video.test.ts`，15/15 通过。覆盖文生/图生/编辑/查询、原生与代理响应、HTTP 400/401、非 JSON、请求和响应体超时、轮询上限、失败终态、完整下载及失败恢复。
+- 冒烟：5 个 npm 入口 dry-run、帮助及本地 `test.webp` data URL 构造通过；GET 任务 ID 正确编码且无请求体。
+- 静态检查：`npx tsc --noEmit --pretty false`、`git diff --check` 均退出 0。
+- 完整输出见项目 [.codex/testing.md](.codex/testing.md) 和 [.codex/grok-tests.log](.codex/grok-tests.log)，包含测试和各 npm 预演的实际输出；无失败测试。
+- 真实 API 未执行：本次依据文档实现并本地模拟验证，未创建付费视频任务。OpenLux 真实响应、模型权限、data URL 透传及显式编辑比例/分辨率是否受支持仍未验证，已在使用说明列明。
+
+## 2026-11-21 Claude：OpenLux Gemini 图片生成
+
+- 新增 `src/openlux-gemini-image.ts`（basic / base64 / pro / edit / custom）、9 项 `node:test` 测试、5 个 `openlux:gemini-image:*` npm 命令。
+- 单元测试：`node --experimental-strip-types --test src/openlux-gemini-image.test.ts` 9/9 通过；`npx tsc --noEmit` 通过；4 个预设 dry-run 请求体正确。
+- 真实调用：`basic -m gemini-2.5-flash-image` 成功（HTTP 200，34.9s），`response_format=url` 时图片位于 `parts[].fileData.fileUri`，已下载 PNG。`gemini-2.5-flash-image-preview` 返回 404 No available channel，默认模型已改为正式版。base64 / pro / edit 未真实调用。
+- 2026-11-21 追加：`MODELS` 加入 `gemini-3-pro-image`、`gemini-3.1-flash-image`，3.1 专属比例/512 判断改为前缀匹配。真实调用均 HTTP 200：`gemini-3-pro-image`（url，3:4/2K）→ 1792×2400 JPG，41.7s；`gemini-3.1-flash-image`（默认 base64，1:4/512）→ 256×1024 JPG，35.1s，图片在 `inlineData`。9/9 测试、tsc 通过。
+- 2026-11-21 追加：pro / edit 预设默认模型改为正式版 `gemini-3-pro-image` / `gemini-3.1-flash-image`。`edit` 真实调用 HTTP 200（15.8s，1MB 参考图 inlineData 上传正常）→ 1024×1024 JPG。
+
+## 2026-11-23 Claude：OpenLux VEO 视频
+
+- 新增 `src/openlux-veo-video.ts`（basic / frames / components / custom / query）、10 项 `node:test` 测试、5 个 `openlux:veo:*` npm 命令。
+- 单元测试 10/10 通过；`npx tsc --noEmit` 通过；frames dry-run 请求体正确。
+- 真实调用：文档中的 `veo3.1-fast` 返回 404 model_not_found；`/v1/models` 显示当前 token 只有 `veo_3_1`、`veo_3_1-fast`、`veo_3_1-components`，默认模型已改用这些。
+- `basic`（veo_3_1-fast）HTTP 200，任务 `task_rKUKIgso9LLG8mmzHsGQCEc6uODq1wNc`，状态流转 queued → in_progress → completed，耗时约 81s；结果在顶层 `video_url`，已下载 1280×720 MP4（4.5MB）。响应为 OpenAI videos 风格（object/progress/task_id），与文档示例不同，脚本已兼容。
+- 2026-11-23 追加：本地图片改为上传腾讯云 COS 换 URL（复用 `cos-upload.ts`，去掉 data URL 方式）。实测存储桶私有读，公开 URL 匿名访问 403，改用 1 小时签名 URL（GET 200）。`frames --image test.webp` 真实调用 HTTP 200，105s 完成，已下载 MP4（1.6MB）。用未签名 URL 提交时 OpenLux 返回 503 "model service is temporarily unavailable"，与图片拉不到有关的可能性较大，但未单独证实。11/11 测试、tsc 通过。
+- 2026-11-23 追加：`basic --model veo_3_1` 真实调用 HTTP 200，任务 task_PJAN12r4Tss1YBv3Fg2QOsIfsnVflsv9，服务端耗时 82s（脚本计 103s），1280×720 / 7.93s / h264+aac MP4（4.7MB）。
+- 未真实调用：components、首尾帧双图。
+
+## 2026-11-23 Claude：OpenLux 万相（Wan）视频
+
+- 新增 `src/openlux-wan-video.ts`（basic / custom / query）、9 项 `node:test` 测试、3 个 `openlux:wan:*` npm 命令。
+- 单元测试 9/9 通过；`npx tsc --noEmit` 通过；basic dry-run 请求体与文档示例结构一致。
+- `/v1/models` 可用 wan 模型：wan2.5-i2v-preview、wan2.6-i2v、wan3.0-video（另有 happyhorse-* 系列未接入）。
+- 真实调用 `basic`（wan2.5-i2v-preview，文档示例图，480P，audio=true）：HTTP 200，任务 63dc8820-c316-422b-819f-e1b88e4222f9，PENDING → RUNNING → SUCCEEDED，68s；响应与 DashScope 原生一致，视频在 `output.video_url`（阿里云 OSS 签名链接），usage `{SR:480,duration:5}`，已下载 MP4（1.66MB）。
+- 未真实调用：wan2.6-i2v、wan3.0-video、本地图片 COS 上传路径。
+
+## 2026-11-30 Claude：Mureka 生成配乐
+
+- 来源：platform.mureka.ai 文档站内嵌 OpenAPI（InstrumentalGenerateReq / InstrumentalTask），`POST /v1/instrumental/generate` + `GET /v1/instrumental/query/{task_id}`。
+- 新增 `src/mureka-instrumental.ts`（basic/custom/query）与 `src/mureka-instrumental.test.ts`。
+- 本地模拟测试 9/9 通过；`npx tsc --noEmit` 无新增错误；`git diff --check` 通过；dry-run 请求体符合文档示例。
+- 未执行真实接口调用：会消耗 Mureka 额度（按生成数量计费）。
+- 真实测试（同日，用户授权）：`npm run mureka:instrumental:basic` 成功，任务 174674730287105，auto 实际解析为 mureka-9.5，约 62s 完成，下载 mp3 5.7MB / 177.9s。实际返回的 choices 不带 `index`，脚本按数组下标命名文件。
